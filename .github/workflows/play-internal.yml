@@ -1,0 +1,104 @@
+name: Publish to Play internal testing
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version_name:
+        description: App version name, for example 0.1.1
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: play-internal-publish
+  cancel-in-progress: false
+
+jobs:
+  publish-internal:
+    name: Build and publish signed AAB to internal testing
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+
+      - name: Set up Java
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      - name: Install Android SDK platform
+        run: |
+          yes | sdkmanager --licenses >/dev/null
+          sdkmanager "platforms;android-37" "build-tools;36.0.0"
+
+      - name: Resolve release version
+        id: version
+        env:
+          INPUT_VERSION_NAME: ${{ inputs.version_name }}
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            version_name="${GITHUB_REF_NAME#v}"
+          else
+            version_name="$INPUT_VERSION_NAME"
+          fi
+          if [[ -z "$version_name" ]]; then
+            echo "A version name is required." >&2
+            exit 1
+          fi
+          if [[ ! "$version_name" =~ ^[0-9]+(\.[0-9]+){1,3}([.-][A-Za-z0-9.-]+)?$ ]]; then
+            echo "Version name must look like 0.1.1 or 1.2.0-rc1." >&2
+            exit 1
+          fi
+          echo "version_name=$version_name" >> "$GITHUB_OUTPUT"
+
+      - name: Decode upload keystore
+        env:
+          ANDROID_UPLOAD_KEYSTORE_BASE64: ${{ secrets.ANDROID_UPLOAD_KEYSTORE_BASE64 }}
+        run: |
+          test -n "$ANDROID_UPLOAD_KEYSTORE_BASE64" || { echo "Missing ANDROID_UPLOAD_KEYSTORE_BASE64 secret." >&2; exit 1; }
+          printf '%s' "$ANDROID_UPLOAD_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/siteledger-upload.jks"
+
+      - name: Build signed Android App Bundle
+        env:
+          ANDROID_UPLOAD_STORE_FILE: ${{ runner.temp }}/siteledger-upload.jks
+          ANDROID_UPLOAD_STORE_PASSWORD: ${{ secrets.ANDROID_UPLOAD_STORE_PASSWORD }}
+          ANDROID_UPLOAD_KEY_ALIAS: ${{ secrets.ANDROID_UPLOAD_KEY_ALIAS }}
+          ANDROID_UPLOAD_KEY_PASSWORD: ${{ secrets.ANDROID_UPLOAD_KEY_PASSWORD }}
+          RELEASE_VERSION_NAME: ${{ steps.version.outputs.version_name }}
+        run: |
+          test -n "$ANDROID_UPLOAD_STORE_PASSWORD" || { echo "Missing ANDROID_UPLOAD_STORE_PASSWORD secret." >&2; exit 1; }
+          test -n "$ANDROID_UPLOAD_KEY_ALIAS" || { echo "Missing ANDROID_UPLOAD_KEY_ALIAS secret." >&2; exit 1; }
+          test -n "$ANDROID_UPLOAD_KEY_PASSWORD" || { echo "Missing ANDROID_UPLOAD_KEY_PASSWORD secret." >&2; exit 1; }
+          version_code=$((10000 + GITHUB_RUN_NUMBER))
+          ./gradlew --no-daemon bundleRelease \
+            -PsiteledgerVersionCode="$version_code" \
+            -PsiteledgerVersionName="$RELEASE_VERSION_NAME"
+
+      - name: Save signed app bundle
+        uses: actions/upload-artifact@v6
+        with:
+          name: siteledger-release-aab-${{ steps.version.outputs.version_name }}
+          path: app/build/outputs/bundle/release/app-release.aab
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Check Play service account secret
+        env:
+          GOOGLE_PLAY_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON }}
+        run: test -n "$GOOGLE_PLAY_SERVICE_ACCOUNT_JSON" || { echo "Missing GOOGLE_PLAY_SERVICE_ACCOUNT_JSON secret." >&2; exit 1; }
+
+      - name: Publish bundle to Google Play internal testing
+        uses: r0adkll/upload-google-play@e738b9dd8f2476ea806d921b64aacd24f34515a5 # v1.1.5
+        with:
+          serviceAccountJsonPlainText: ${{ secrets.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON }}
+          packageName: com.siteledger.expenses
+          releaseFiles: app/build/outputs/bundle/release/app-release.aab
+          tracks: internal
+          status: completed
